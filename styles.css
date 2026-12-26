@@ -345,6 +345,10 @@
 	line-height: 1.5;
 	padding: 0 var(--size-4-3);
 	text-align: var(--stereo-lyrics-align, left);
+	/* Obsidian disables selection on the workspace chrome; lyrics are text
+	   content and must stay selectable/copyable. */
+	user-select: text;
+	-webkit-user-select: text;
 }
 
 /* Breathing room so the first and last synced lines can still center. */
@@ -360,6 +364,8 @@
 	color: var(--text-muted);
 	white-space: pre-wrap;
 	transition: color 150ms ease;
+	user-select: text;
+	-webkit-user-select: text;
 }
 
 .stereo-lyrics-synced .stereo-lyrics-line {
@@ -379,6 +385,26 @@
 	color: var(--text-muted);
 	text-align: center;
 	padding-top: var(--size-4-8);
+}
+
+/* Inline playback queue — read-only rows in the art/lyrics slot. */
+
+.stereo-now-queue-wrap {
+	display: flex;
+	flex: 1;
+	min-height: 120px;
+	padding: var(--size-4-2);
+}
+
+.stereo-now-queue {
+	flex: 1;
+	min-width: 0;
+	overflow-y: auto;
+	padding: 0 var(--size-4-3);
+}
+
+.stereo-now-queue-row {
+	cursor: pointer;
 }
 
 /* Section headings on the Favorites page */
@@ -454,12 +480,56 @@
 }
 
 /* Track info — the three lines sit in one tight block (title / artist /
-   album), not spread apart by the page gap, so the art gets the room. */
+   album), not spread apart by the page gap, so the art gets the room.
+   When the art slot shows lyrics, the queue or a visualizer, a small cover
+   is attached to the left of the text. */
+
+.stereo-track-row {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: var(--size-4-2);
+	min-width: 0;
+}
+
+.stereo-track-cover {
+	flex: 0 0 auto;
+	width: 3.8em;
+	height: 3.8em;
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+	overflow: hidden;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--text-faint);
+}
+
+.stereo-track-cover-img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+}
+
+.stereo-track-cover-placeholder {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+}
+
+.stereo-track-cover-placeholder svg {
+	width: 36%;
+	height: 36%;
+}
 
 .stereo-track-info {
 	display: flex;
 	flex-direction: column;
 	gap: var(--size-2-1);
+	min-width: 0;
 	/* The art wrap (flex: 1) absorbs the surplus and pushes the control cluster
 	   to the bottom, so the title/artist/album block sits statically on top of
 	   the seek bar regardless of Now Playing view or widget size. */
@@ -528,31 +598,139 @@
 	height: 22px;
 }
 
-.stereo-play-button {
-	color: var(--text-normal);
-}
-
 .stereo-transport-row .stereo-play-button svg {
 	width: 34px;
 	height: 34px;
 }
 
-/* Volume */
-
-.stereo-volume-row {
-	display: flex;
-	align-items: center;
-	gap: var(--size-4-2);
+/* Muted state colors: pause is red, play is green. Opacity keeps them calm
+   in both light and dark themes without dimming the button chrome. */
+.stereo-play-toggle:not(:disabled) svg {
+	opacity: 0.7;
 }
 
-.stereo-volume-icon {
-	display: flex;
-	color: var(--text-muted);
+.stereo-play-toggle.stereo-playing {
+	color: var(--color-red);
 }
 
-.stereo-volume {
-	flex: 1;
-	min-width: 0; /* let the slider shrink instead of overflowing the row */
+.stereo-play-toggle:not(.stereo-playing) {
+	color: var(--color-green);
+}
+
+.stereo-play-toggle:not(:disabled):hover svg {
+	opacity: 0.9;
+}
+
+/* The play state reads brighter than the muted pause state. */
+.stereo-play-toggle:not(.stereo-playing):not(:disabled) svg {
+	opacity: 0.95;
+}
+
+.stereo-play-toggle:disabled {
+	color: var(--text-faint);
+}
+
+/* Volume popover (extras row) */
+
+.stereo-volume-control {
+	position: relative;
+	display: flex;
+}
+
+.stereo-volume-popup {
+	position: absolute;
+	right: 0;
+	bottom: calc(100% + var(--size-2-2));
+	z-index: 20;
+	width: 48px;
+	height: 234px;
+	--stereo-volume-level: 0%;
+	--stereo-volume-ratio: 0;
+	--stereo-volume-track: 198px;
+	--stereo-volume-slot: 16px;
+	padding: var(--size-2-2);
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	box-shadow: var(--shadow-s);
+}
+
+/* Decorative right triangle: right angle top-left, base on top (100%),
+   hypotenuse on the right, apex at the bottom-left (0%). */
+.stereo-volume-rail {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	width: 28px;
+	height: var(--stereo-volume-track);
+	transform: translate(-50%, -50%);
+	clip-path: polygon(0 0, 100% 0, 0 100%);
+	background: linear-gradient(
+		to top,
+		var(--interactive-accent) 0 var(--stereo-volume-level),
+		var(--background-modifier-border) var(--stereo-volume-level) 100%
+	);
+	pointer-events: none;
+	z-index: 1;
+}
+
+/* The visible slot is a plain div so it stays perfectly centred and sized
+   regardless of theme or native thumb styling. It follows the slider value. */
+.stereo-volume-slot {
+	position: absolute;
+	left: 50%;
+	bottom: calc(
+		(100% - var(--stereo-volume-track)) / 2 +
+			(var(--stereo-volume-track) - var(--stereo-volume-slot)) *
+			var(--stereo-volume-ratio)
+	);
+	width: 40px;
+	height: var(--stereo-volume-slot);
+	transform: translateX(-50%);
+	border-radius: 999px;
+	background: var(--interactive-accent);
+	box-shadow: 0 0 0 2px var(--background-secondary);
+	pointer-events: none;
+	z-index: 2;
+}
+
+/* The native input stays on top for dragging, clicking and keyboard. Its
+   own track and thumb are invisible, so only the div slot shows through. */
+.stereo-volume-popup input.stereo-volume {
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	width: var(--stereo-volume-track);
+	height: 40px;
+	margin: 0;
+	padding: 0;
+	border: none;
+	overflow: visible;
+	appearance: none;
+	-webkit-appearance: none;
+	background: transparent;
+	transform: translate(-50%, -50%) rotate(-90deg);
+	z-index: 3;
+}
+
+.stereo-volume-popup input.stereo-volume::-webkit-slider-runnable-track {
+	height: 8px;
+	margin: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+}
+
+.stereo-volume-popup input.stereo-volume::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 16px;
+	height: 40px;
+	margin-top: -16px;
+	border: none;
+	border-radius: 999px;
+	background: transparent;
+	box-shadow: none;
+	opacity: 0;
 }
 
 /* Extras */
@@ -1043,8 +1221,8 @@
 
 .stereo-mini {
 	display: flex;
-	align-items: center;
-	gap: var(--size-4-2);
+	flex-direction: column;
+	gap: var(--size-2-2);
 	border-top: 1px solid var(--background-modifier-border);
 	padding-top: var(--size-4-2);
 	margin-top: var(--size-4-2);
@@ -1056,6 +1234,49 @@
 		opacity: 0;
 		transform: translateY(10px);
 	}
+}
+
+.stereo-mini-top {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-2);
+}
+
+.stereo-mini-bottom {
+	display: flex;
+	align-items: center;
+	gap: var(--size-2-2);
+}
+
+.stereo-mini-bottom .stereo-mini-seek {
+	flex: 1;
+	min-width: 0;
+}
+
+.stereo-mini-bottom .stereo-button svg {
+	width: 18px;
+	height: 18px;
+}
+
+.stereo-mini-bottom .stereo-play-toggle svg {
+	width: 24px;
+	height: 24px;
+}
+
+.stereo-mini-bottom .stereo-mini-skip svg {
+	width: 12px;
+	height: 12px;
+}
+
+.stereo-mini-top .stereo-mini-heart svg {
+	width: 12px;
+	height: 12px;
+}
+
+.stereo-mini-time {
+	min-width: 2.6em;
+	text-align: right;
+	font-variant-numeric: tabular-nums;
 }
 
 .stereo-mini-thumb {
@@ -1088,20 +1309,286 @@
 	flex: 1;
 	min-width: 0;
 	cursor: pointer;
+	text-align: center;
 }
 
 .stereo-mini-title {
 	color: var(--text-normal);
 	font-size: var(--font-ui-small);
+	font-weight: var(--font-semibold);
+	line-height: var(--line-height-tight);
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
 
-.stereo-mini-artist {
+.stereo-mini-byline {
+	display: flex;
+	justify-content: center;
+	gap: 0.35em;
+	min-width: 0;
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
+	line-height: var(--line-height-tight);
 	white-space: nowrap;
+}
+
+.stereo-mini-artist,
+.stereo-mini-album {
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+.stereo-mini-link {
+	cursor: pointer;
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}
+
+.stereo-mini-link:hover {
+	color: var(--text-normal);
+}
+
+/* --- Share links --- */
+
+.stereo-share-modal {
+	min-width: min(460px, 90vw);
+}
+
+.stereo-share-target {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 10px 12px;
+	margin-bottom: 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+}
+
+.stereo-share-target-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--text-muted);
+}
+
+.stereo-share-target-icon svg {
+	width: 18px;
+	height: 18px;
+}
+
+.stereo-share-target-text {
+	min-width: 0;
+}
+
+.stereo-share-target-title {
+	font-weight: var(--font-semibold);
+	overflow-wrap: anywhere;
+}
+
+.stereo-share-target-sub,
+.stereo-share-hint,
+.stereo-share-result-details {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.stereo-share-target-sub {
+	margin-top: 2px;
+}
+
+.stereo-share-hint {
+	margin: 0 0 12px;
+	line-height: var(--line-height-normal);
+}
+
+.stereo-share-error {
+	min-height: 1em;
+	color: var(--text-error);
+	font-size: var(--font-ui-smaller);
+}
+
+.stereo-share-actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 8px;
+	margin-top: 12px;
+}
+
+.stereo-share-result-heading {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 10px;
+	color: var(--text-success);
+	font-weight: var(--font-semibold);
+}
+
+.stereo-share-result-icon {
+	display: flex;
+	align-items: center;
+}
+
+.stereo-share-link-input {
+	width: 100%;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+}
+
+.stereo-share-result-details {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	margin-top: 10px;
+	line-height: var(--line-height-normal);
+}
+
+.stereo-share-toolbar {
+	display: flex;
+	justify-content: flex-end;
+	margin-bottom: 8px;
+}
+
+.stereo-share-status {
+	min-height: 1.4em;
+	margin-bottom: 8px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	line-height: var(--line-height-normal);
+}
+
+.stereo-share-status.stereo-share-error {
+	color: var(--text-error);
+}
+
+.stereo-share-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-height: 55vh;
+	overflow-y: auto;
+}
+
+.stereo-share-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 10px 12px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+}
+
+.stereo-share-row-main {
+	flex: 1 1 220px;
+	min-width: 0;
+}
+
+.stereo-share-row-title {
+	font-weight: var(--font-semibold);
+	overflow-wrap: anywhere;
+}
+
+.stereo-share-row-meta {
+	margin-top: 2px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	line-height: var(--line-height-normal);
+}
+
+.stereo-share-row-url {
+	margin-top: 4px;
+	color: var(--text-faint);
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	overflow-wrap: anywhere;
+	user-select: text;
+}
+
+.stereo-share-row-actions {
+	display: flex;
+	flex-shrink: 0;
+	gap: 2px;
+}
+
+.stereo-share-expired {
+	opacity: 0.7;
+}
+
+.stereo-share-expired .stereo-share-row-meta {
+	color: var(--text-error);
+}
+
+/* --- Servers --- */
+
+.stereo-server-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-height: 60vh;
+	overflow-y: auto;
+	margin-top: 8px;
+}
+
+.stereo-server-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 10px 12px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+}
+
+.stereo-server-row-active {
+	border-color: var(--interactive-accent);
+	background: var(--background-modifier-hover);
+}
+
+.stereo-server-row-main {
+	flex: 1 1 260px;
+	min-width: 0;
+}
+
+.stereo-server-row-title {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	font-weight: var(--font-semibold);
+	overflow-wrap: anywhere;
+}
+
+.stereo-server-active-badge {
+	padding: 1px 6px;
+	border-radius: var(--radius-s);
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-normal);
+}
+
+.stereo-settings-servers {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
+}
+
+.stereo-settings-servers .stereo-server-list {
+	max-height: none;
+	overflow: visible;
+	margin-top: 0;
+}
+
+.stereo-server-radio {
+	flex-shrink: 0;
+	margin: 2px 0 0;
+}
+
+.stereo-server-add {
+	align-self: flex-start;
+	margin-top: 2px;
 }

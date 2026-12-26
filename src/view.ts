@@ -1,11 +1,19 @@
-import { ItemView, Menu, Notice, WorkspaceLeaf, setIcon } from "obsidian";
+import {
+	ItemView,
+	Menu,
+	Notice,
+	WorkspaceLeaf,
+	requestUrl,
+	setIcon,
+} from "obsidian";
 import radioTowerSvg from "../radio-tower.svg";
 import boomboxSvg from "../boombox.svg";
 import stereoBoomboxSvg from "../stereo-boombox.svg";
 import { getLyrics, type Lyrics } from "./lyrics";
 import { LibraryPane } from "./library";
-import { PlaylistNameModal } from "./modals";
+import { PlaylistNameModal, PlaylistSharePickerModal } from "./modals";
 import { SearchPane } from "./search";
+import { shareTargetForPlaylist, shareTargetForSong } from "./share";
 import { Visualizer, type VisualizerMode } from "./visualizer";
 import type StereoPlugin from "./main";
 import type { PlayerState } from "./player";
@@ -19,11 +27,56 @@ function svgDataUri(svg: string): string {
 	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-/** Queue is a full page like the others, but has no top tab — the player's
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+	return new Promise((resolve, reject) => {
+		const img = new Image();
+		img.onload = () => resolve(img);
+		img.onerror = () => reject(new Error("Could not load the image."));
+		img.src = src;
+	});
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, type: string): Promise<Blob> {
+	return new Promise((resolve, reject) => {
+		canvas.toBlob(
+			(blob) =>
+				blob ? resolve(blob) : reject(new Error("Could not encode the image.")),
+			type
+		);
+	});
+}
+
+/** Sniff the common raster formats so the original PNG bytes can be copied
+ * directly even when the server sends a generic content type. */
+function sniffImageType(buffer: ArrayBuffer): string | null {
+	const b = new Uint8Array(buffer, 0, Math.min(12, buffer.byteLength));
+	if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+		return "image/png";
+	}
+	if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+	if (
+		b[0] === 0x52 &&
+		b[1] === 0x49 &&
+		b[2] === 0x46 &&
+		b[3] === 0x46 &&
+		b[8] === 0x57 &&
+		b[9] === 0x45 &&
+		b[10] === 0x42 &&
+		b[11] === 0x50
+	) {
+		return "image/webp";
+	}
+	if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) {
+		return "image/gif";
+	}
+	return null;
+}
+
+/** Queue is a full page like the others; it also has a tab, and the player's
  * list icon (and the mini player's) navigates to it. */
 type TabId = "nowPlaying" | "library" | "queue";
 
-const TAB_IDS: TabId[] = ["nowPlaying", "library", "queue"];
+const TAB_IDS: TabId[] = ["nowPlaying", "queue", "library"];
 
 /** Views that render on the canvas visualizer rather than the album-art image. */
 function isVizView(view: NowPlayingView): view is VisualizerMode {
@@ -47,7 +100,7 @@ export class StereoView extends ItemView {
 	plugin: StereoPlugin;
 	private unsubscribe: (() => void) | null = null;
 
-	// Tabs (queue has a page but no tab button)
+	// Tabs
 	private tabButtons: Partial<Record<TabId, HTMLButtonElement>> = {};
 	private pages: Record<TabId, HTMLElement> = {} as Record<TabId, HTMLElement>;
 	private activeTab: TabId = "nowPlaying";
@@ -58,6 +111,10 @@ export class StereoView extends ItemView {
 	private artPlaceholder!: HTMLElement;
 	private viz!: Visualizer;
 	private nowPlayingView: NowPlayingView = "record";
+	private trackRowEl!: HTMLElement;
+	private trackCoverEl!: HTMLElement;
+	private trackCoverImg!: HTMLImageElement;
+	private trackCoverPlaceholder!: HTMLElement;
 	private trackInfoEl!: HTMLElement;
 	private titleEl!: HTMLElement;
 	private artistEl!: HTMLElement;
@@ -68,12 +125,20 @@ export class StereoView extends ItemView {
 	private previousButton!: HTMLButtonElement;
 	private playButton!: HTMLButtonElement;
 	private nextButton!: HTMLButtonElement;
-	private volumeSlider!: HTMLInputElement;
+	private extrasRow!: HTMLElement;
+	private volumeControlEl: HTMLElement | null = null;
+	private volumeButton: HTMLButtonElement | null = null;
+	private volumePopup: HTMLElement | null = null;
+	private volumeSlider: HTMLInputElement | null = null;
+	private volumeWheelDelta = 0;
+	private volumeHideTimer: number | null = null;
+	private volumeDismissCleanup: (() => void) | null = null;
 	private shuffleButton!: HTMLButtonElement;
 	private repeatButton!: HTMLButtonElement;
 	private queueButton!: HTMLButtonElement;
 	private stationButton!: HTMLButtonElement;
 	private favoriteButton!: HTMLButtonElement;
+	private trackShareButton!: HTMLButtonElement;
 	private errorEl!: HTMLElement;
 
 	// Lyrics panel (swaps in for the art area while toggled on)
@@ -81,6 +146,10 @@ export class StereoView extends ItemView {
 	private lyricsWrap!: HTMLElement;
 	private lyricsScroll!: HTMLElement;
 	private lyricsVisible = false;
+	// Inline playback queue panel (also swaps in for the art area)
+	private nowQueueWrap!: HTMLElement;
+	private nowQueueScroll!: HTMLElement;
+	private queueVisible = false;
 	/** Track id the panel currently shows; null forces a reload. */
 	private lyricsLoadedFor: string | null = null;
 	/** Bumped per load; stale async loads bail. */
@@ -92,6 +161,7 @@ export class StereoView extends ItemView {
 	// Queue page
 	private queueTitleEl!: HTMLElement;
 	private moreButton!: HTMLButtonElement;
+	private queueShareButton!: HTMLButtonElement;
 	private queueList!: HTMLElement;
 	private undoButton!: HTMLButtonElement;
 	private queueErrorEl!: HTMLElement;
@@ -104,7 +174,14 @@ export class StereoView extends ItemView {
 	private miniThumbPlaceholder!: HTMLElement;
 	private miniTitleEl!: HTMLElement;
 	private miniArtistEl!: HTMLElement;
+	private miniAlbumEl!: HTMLElement;
+	private miniSepEl!: HTMLElement;
+	private miniElapsedEl!: HTMLElement;
+	private miniSeekSlider!: HTMLInputElement;
+	private miniPreviousButton!: HTMLButtonElement;
 	private miniPlayButton!: HTMLButtonElement;
+	private miniNextButton!: HTMLButtonElement;
+	private miniFavoriteButton!: HTMLButtonElement;
 
 	// Library & search
 	private library!: LibraryPane;
@@ -124,6 +201,7 @@ export class StereoView extends ItemView {
 	private renderedQueue: Song[] | null = null;
 	private renderedIndex = -1;
 	private seeking = false;
+	private miniSeeking = false;
 
 	constructor(leaf: WorkspaceLeaf, plugin: StereoPlugin) {
 		super(leaf);
@@ -162,6 +240,7 @@ export class StereoView extends ItemView {
 		// Tabs
 		const tabBar = root.createDiv({ cls: "stereo-tabs" });
 		this.tabButtons.nowPlaying = this.tabButton(tabBar, "Now playing", "nowPlaying");
+		this.tabButtons.queue = this.tabButton(tabBar, "Queue", "queue");
 		this.tabButtons.library = this.tabButton(tabBar, "Library", "library");
 
 		this.pagesEl = root.createDiv({ cls: "stereo-pages" });
@@ -186,6 +265,7 @@ export class StereoView extends ItemView {
 			{
 				onActiveChange: (active) => {
 					this.searchActive = active;
+					if (active) this.closeVolumePopup();
 					this.searchResultsEl.toggleClass("stereo-hidden", !active);
 					this.pagesEl.toggleClass("stereo-hidden", active);
 					this.updateMiniVisibility();
@@ -223,12 +303,15 @@ export class StereoView extends ItemView {
 
 		this.setActiveTab("nowPlaying");
 		this.applyNowPlayingView();
+		this.syncShareUi();
 		this.unsubscribe = this.plugin.player.subscribe((state) => {
 			this.render(state);
 		});
 	}
 
 	async onClose(): Promise<void> {
+		this.clearVolumeHideTimer();
+		this.unregisterVolumeDismissListeners();
 		this.removeChild(this.library);
 		this.viz.stop();
 		this.statusBarObserver?.disconnect();
@@ -260,9 +343,15 @@ export class StereoView extends ItemView {
 		if (!page || page.clientHeight === 0) return;
 		let others = 0;
 		for (const child of Array.from(page.children)) {
-			// The art wrap and the lyrics panel both flex-grow into the leftover
-			// space, so neither counts toward the fixed rows we subtract.
-			if (child === this.artWrap || child === this.lyricsWrap) continue;
+			// The art wrap, lyrics panel and inline queue all flex-grow into the
+			// leftover space, so none counts toward the fixed rows we subtract.
+			if (
+				child === this.artWrap ||
+				child === this.lyricsWrap ||
+				child === this.nowQueueWrap
+			) {
+				continue;
+			}
 			others += (child as HTMLElement).offsetHeight;
 		}
 		const pageStyle = getComputedStyle(page);
@@ -322,7 +411,125 @@ export class StereoView extends ItemView {
 					})
 			);
 		}
+		const coverArt = this.plugin.player.getState().track?.coverArt;
+		if (this.plugin.settings.contextualCopyButtons) {
+			menu.addSeparator();
+			menu.addItem((item) =>
+				item
+					.setTitle("Copy cover")
+					.setIcon("image")
+					.setDisabled(!coverArt)
+					.onClick(() => {
+						if (coverArt) void this.copyCover(coverArt);
+					})
+			);
+		}
 		menu.showAtMouseEvent(evt);
+	}
+
+	/** Copy the track cover to the image clipboard. A PNG original is copied
+	 * byte-for-byte; other formats (usually JPEG) are decoded and re-encoded
+	 * losslessly as PNG, because Chromium's clipboard only accepts PNG. */
+	private async copyCover(coverArt: string): Promise<void> {
+		let objectUrl: string | null = null;
+		try {
+			const response = await requestUrl({
+				url: this.plugin.client.coverArtUrl(coverArt),
+			});
+			const bytes = response.arrayBuffer;
+			const headerType = (response.headers["content-type"] ?? "")
+				.split(";")[0]
+				?.trim()
+				.toLowerCase() ?? "";
+			const type = sniffImageType(bytes) ?? headerType;
+			const canCopyOriginal =
+				type === "image/png" ||
+				(type === "image/jpeg" &&
+					typeof ClipboardItem !== "undefined" &&
+					typeof ClipboardItem.supports === "function" &&
+					ClipboardItem.supports("image/jpeg"));
+			if (canCopyOriginal) {
+				await this.writeClipboardImage(new Blob([bytes], { type }), type);
+				return;
+			}
+
+			const source = new Blob([bytes], {
+				type: type.startsWith("image/") ? type : "image/jpeg",
+			});
+			objectUrl = URL.createObjectURL(source);
+			const img = await loadImageElement(objectUrl);
+			const canvas = document.createElement("canvas");
+			canvas.width = Math.max(1, img.naturalWidth);
+			canvas.height = Math.max(1, img.naturalHeight);
+			const ctx = canvas.getContext("2d");
+			if (!ctx) throw new Error("Could not create a 2D canvas.");
+			ctx.drawImage(img, 0, 0);
+			const png = await canvasToBlob(canvas, "image/png");
+			await this.writeClipboardImage(png, "image/png");
+		} catch {
+			new Notice("Could not copy the cover to the clipboard.");
+		} finally {
+			if (objectUrl) URL.revokeObjectURL(objectUrl);
+		}
+	}
+
+	private async writeClipboardImage(blob: Blob, type: string): Promise<void> {
+		if (typeof ClipboardItem === "undefined") {
+			throw new Error("Image clipboard is not available.");
+		}
+		await navigator.clipboard.write([
+			new ClipboardItem({ [type]: blob }),
+		]);
+	}
+
+	/** Right-click menu on the track info: copy artist / artist - track /
+	 * artist - album - track, plus the cover. Missing fields disable the
+	 * relevant entries. */
+	private showTrackCopyMenu(evt: MouseEvent): void {
+		if (!this.plugin.settings.contextualCopyButtons) return;
+		const track = this.plugin.player.getState().track;
+		if (!track) return;
+		evt.preventDefault();
+
+		const artist = track.artist?.trim() ?? "";
+		const title = track.title?.trim() ?? "";
+		const album = track.album?.trim() ?? "";
+		const entries: { label: string; parts: string[] }[] = [
+			{ label: "Copy artist", parts: [artist] },
+			{ label: "Copy artist - track", parts: [artist, title] },
+			{ label: "Copy artist - album - track", parts: [artist, album, title] },
+		];
+
+		const menu = new Menu();
+		for (const entry of entries) {
+			const text = entry.parts.filter(Boolean).join(" - ");
+			const complete = entry.parts.every(Boolean);
+			menu.addItem((item) =>
+				item
+					.setTitle(entry.label)
+					.setIcon("copy")
+					.setDisabled(!complete)
+					.onClick(() => this.copyToClipboard(text))
+			);
+		}
+		const coverArt = track.coverArt;
+		menu.addSeparator();
+		menu.addItem((item) =>
+			item
+				.setTitle("Copy cover")
+				.setIcon("image")
+				.setDisabled(!coverArt)
+				.onClick(() => {
+					if (coverArt) void this.copyCover(coverArt);
+				})
+		);
+		menu.showAtMouseEvent(evt);
+	}
+
+	private copyToClipboard(text: string): void {
+		void navigator.clipboard.writeText(text).catch(() => {
+			new Notice("Could not copy to the clipboard.");
+		});
 	}
 
 	/** The effective Now Playing view for a track. Internet-radio streams have no
@@ -340,9 +547,25 @@ export class StereoView extends ItemView {
 	/** Apply the configured Now Playing view (art shape / visualizer). */
 	applyNowPlayingView(): void {
 		this.applyLyricsStyle();
+		this.syncVolumeControl();
 		const state = this.plugin.player.getState();
 		this.setEffectiveView(this.effectiveNowPlayingView(state.track));
 		this.render(state);
+	}
+
+	/** Show or hide share controls after the settings toggle changes. */
+	syncShareUi(): void {
+		const enabled = this.plugin.settings.sharingEnabled;
+		this.library?.setSharingEnabled(enabled);
+		this.queueShareButton?.toggleClass("stereo-hidden", !enabled);
+		this.trackShareButton?.toggleClass("stereo-hidden", !enabled);
+	}
+
+	/** Rebuild library data after the active server changes. */
+	reloadForConnection(): void {
+		this.search?.close();
+		this.library?.reload();
+		this.render(this.plugin.player.getState());
 	}
 
 	/** Switch the active presentation (art shape / visualizer mode). Does not
@@ -357,6 +580,7 @@ export class StereoView extends ItemView {
 			this.viz.setMode(view);
 		}
 		this.updateVizRunning();
+		this.updateTrackCoverVisibility();
 	}
 
 	/** The visualizer animates only while it is actually on screen. */
@@ -366,12 +590,25 @@ export class StereoView extends ItemView {
 			isViz &&
 			this.activeTab === "nowPlaying" &&
 			!this.searchActive &&
-			!this.lyricsVisible
+			!this.lyricsVisible &&
+			!this.queueVisible
 		) {
 			this.viz.start();
 		} else {
 			this.viz.stop();
 		}
+	}
+
+	/** Show the small cover beside the track text whenever the big art is not
+	 * visible: lyrics/queue panel open, or a visualizer in the art slot. */
+	private updateTrackCoverVisibility(): void {
+		const coverArt = this.plugin.player.getState().track?.coverArt;
+		const show =
+			!!coverArt &&
+			(this.lyricsVisible ||
+				this.queueVisible ||
+				isVizView(this.nowPlayingView));
+		this.trackCoverEl.toggleClass("stereo-hidden", !show);
 	}
 
 	// --- lyrics ---
@@ -408,15 +645,24 @@ export class StereoView extends ItemView {
 		this.contentEl.style.setProperty("--stereo-lyrics-size", `${px}px`);
 	}
 
-	/** Swap the art area and the lyrics panel; (re)load lyrics when shown. */
-	private applyLyricsVisibility(): void {
-		this.artWrap.toggleClass("stereo-hidden", this.lyricsVisible);
-		this.lyricsWrap.toggleClass("stereo-hidden", !this.lyricsVisible);
-		this.lyricsButton.toggleClass("stereo-button-active", this.lyricsVisible);
+	/** Swap the art area between the cover/visualizer, lyrics and the inline
+	 * queue. The two panels are mutually exclusive. */
+	private applyArtPanels(): void {
+		const showLyrics = this.lyricsVisible;
+		const showQueue = this.queueVisible;
+		this.artWrap.toggleClass("stereo-hidden", showLyrics || showQueue);
+		this.lyricsWrap.toggleClass("stereo-hidden", !showLyrics);
+		this.nowQueueWrap.toggleClass("stereo-hidden", !showQueue);
+		this.lyricsButton.toggleClass("stereo-button-active", showLyrics);
+		this.queueButton.toggleClass("stereo-button-active", showQueue);
 		this.updateVizRunning();
+		this.updateTrackCoverVisibility();
 		this.updateArtSize();
-		if (this.lyricsVisible) {
+		if (showLyrics) {
 			void this.loadLyrics(this.plugin.player.getState().track);
+		}
+		if (showQueue) {
+			this.renderNowQueue(this.plugin.player.getState(), true);
 		}
 	}
 
@@ -456,17 +702,79 @@ export class StereoView extends ItemView {
 			const el = this.lyricsScroll.createDiv({
 				cls: "stereo-lyrics-line",
 				// Empty lines keep their height so verses stay visually grouped.
-				text: line.text || " ",
+				text: line.text || " ",
+			});
+			this.registerDomEvent(el, "contextmenu", (evt) => {
+				this.showLyricsMenu(evt, line.text);
 			});
 			if (lyrics.synced && line.time != null) {
 				const time = line.time;
 				this.registerDomEvent(el, "click", () => {
+					// Do not seek when the click finished a text selection.
+					const selection = el.ownerDocument.getSelection();
+					if (
+						selection &&
+						!selection.isCollapsed &&
+						selection.toString().trim()
+					) {
+						return;
+					}
 					this.plugin.player.seek(time);
 				});
 			}
 			this.lyricsLineEls.push(el);
 		}
 		this.updateLyricsHighlight(this.plugin.player.getState().position, true);
+	}
+
+	/** Right-click a lyric line: copy the line (or the current text selection)
+	 * or the whole lyrics with an `Artist - Track` header. */
+	private showLyricsMenu(evt: MouseEvent, lineText: string): void {
+		if (!this.plugin.settings.contextualCopyButtons) return;
+		const lyrics = this.lyricsData;
+		if (!lyrics) return;
+		evt.preventDefault();
+
+		const line = lineText.trim();
+		const body = lyrics.lines.map((entry) => entry.text).join("\n");
+		const track = this.plugin.player.getState().track;
+		const header = [track?.artist?.trim(), track?.title?.trim()]
+			.filter(Boolean)
+			.join(" - ");
+		const fullText = header ? `**${header}**\n\n${body}` : body;
+
+		// A selection inside the lyrics replaces "Copy line" with the selected
+		// text, so the menu reflects what the user is about to copy.
+		const selection = this.lyricsScroll.ownerDocument.getSelection();
+		const selectionInLyrics =
+			!!selection &&
+			!selection.isCollapsed &&
+			((!!selection.anchorNode &&
+				this.lyricsScroll.contains(selection.anchorNode)) ||
+				(!!selection.focusNode &&
+					this.lyricsScroll.contains(selection.focusNode)));
+		const selectedText =
+			selection && selectionInLyrics ? selection.toString() : "";
+		const copyingSelection = selectedText.trim().length > 0;
+
+		const menu = new Menu();
+		menu.addItem((item) =>
+			item
+				.setTitle(copyingSelection ? "Copy selection" : "Copy line")
+				.setIcon("copy")
+				.setDisabled(copyingSelection ? false : !line)
+				.onClick(() =>
+					this.copyToClipboard(copyingSelection ? selectedText : line)
+				)
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("Copy all lyrics")
+				.setIcon("copy")
+				.setDisabled(!body.trim())
+				.onClick(() => this.copyToClipboard(fullText))
+		);
+		menu.showAtMouseEvent(evt);
 	}
 
 	private lyricsStatus(text: string): void {
@@ -495,12 +803,21 @@ export class StereoView extends ItemView {
 		current.addClass("stereo-lyrics-line-active");
 
 		// Center manually — scrollIntoView would also scroll ancestor panes.
-		const target =
-			current.offsetTop - this.lyricsScroll.clientHeight / 2 + current.clientHeight / 2;
-		this.lyricsScroll.scrollTo({
-			top: Math.max(0, target),
-			behavior: jump ? "auto" : "smooth",
-		});
+		// Keep the view still while the user is selecting text in the lyrics.
+		const selection = this.lyricsScroll.ownerDocument.getSelection();
+		const selecting =
+			!!selection &&
+			!selection.isCollapsed &&
+			!!selection.anchorNode &&
+			this.lyricsScroll.contains(selection.anchorNode);
+		if (!selecting) {
+			const target =
+				current.offsetTop - this.lyricsScroll.clientHeight / 2 + current.clientHeight / 2;
+			this.lyricsScroll.scrollTo({
+				top: Math.max(0, target),
+				behavior: jump ? "auto" : "smooth",
+			});
+		}
 	}
 
 	// --- construction ---
@@ -540,10 +857,70 @@ export class StereoView extends ItemView {
 		// Lyrics panel: swaps in for the art area, sized by the same variable.
 		this.lyricsWrap = page.createDiv({ cls: "stereo-lyrics-wrap stereo-hidden" });
 		this.lyricsScroll = this.lyricsWrap.createDiv({ cls: "stereo-lyrics" });
+		// Make Ctrl/Cmd+C work on a plain DOM selection (custom views are not
+		// editors, so do not rely on Obsidian's editor clipboard handling).
+		this.registerDomEvent(this.lyricsScroll, "copy", (evt) => {
+			const selection = this.lyricsScroll.ownerDocument.getSelection();
+			const text = selection?.toString() ?? "";
+			if (!text || !evt.clipboardData) return;
+			evt.clipboardData.setData("text/plain", text);
+			evt.preventDefault();
+		});
 
-		// Track info — one tight block so the three lines read as a unit.
-		// Artist and album navigate into the library when known.
-		this.trackInfoEl = page.createDiv({ cls: "stereo-track-info" });
+		// Inline queue panel for Now Playing. It shares the art/lyrics slot,
+		// but rows are read-only here: click (or Enter/Space) plays an entry.
+		this.nowQueueWrap = page.createDiv({ cls: "stereo-now-queue-wrap stereo-hidden" });
+		this.nowQueueScroll = this.nowQueueWrap.createDiv({
+			cls: "stereo-now-queue",
+			attr: { role: "list" },
+		});
+		const nowQueueRowAt = (target: EventTarget | null): HTMLElement | null => {
+			const element = target as Element | null;
+			return element?.closest<HTMLElement>(".stereo-now-queue-row") ?? null;
+		};
+		this.registerDomEvent(this.nowQueueScroll, "click", (evt) => {
+			const row = nowQueueRowAt(evt.target);
+			if (!row) return;
+			const index = Number(row.dataset.queueIndex);
+			if (Number.isInteger(index)) void this.plugin.player.playAt(index);
+		});
+		this.registerDomEvent(this.nowQueueScroll, "keydown", (evt) => {
+			if (evt.key !== "Enter" && evt.key !== " ") return;
+			const row = nowQueueRowAt(evt.target);
+			if (!row) return;
+			evt.preventDefault();
+			const index = Number(row.dataset.queueIndex);
+			if (Number.isInteger(index)) void this.plugin.player.playAt(index);
+		});
+		this.registerDomEvent(this.nowQueueScroll, "contextmenu", (evt) => {
+			const row = nowQueueRowAt(evt.target);
+			if (!row) return;
+			const index = Number(row.dataset.queueIndex);
+			if (!Number.isInteger(index)) return;
+			const song = this.plugin.player.getState().queue[index];
+			this.showSongCopyMenu(evt, song);
+		});
+
+		// Track info — the three lines sit in one tight block. When the big art
+		// is hidden (lyrics/queue panels) or replaced by a visualizer, a small
+		// cover sits next to the text instead.
+		this.trackRowEl = page.createDiv({ cls: "stereo-track-row" });
+		this.trackCoverEl = this.trackRowEl.createDiv({
+			cls: "stereo-track-cover stereo-hidden",
+		});
+		this.trackCoverImg = this.trackCoverEl.createEl("img", {
+			cls: "stereo-track-cover-img stereo-hidden",
+			attr: { alt: "" },
+		});
+		this.trackCoverPlaceholder = this.trackCoverEl.createDiv({
+			cls: "stereo-track-cover-placeholder stereo-hidden",
+		});
+		setIcon(this.trackCoverPlaceholder, "music");
+		this.registerDomEvent(this.trackCoverImg, "error", () => {
+			this.trackCoverImg.addClass("stereo-hidden");
+			this.trackCoverPlaceholder.removeClass("stereo-hidden");
+		});
+		this.trackInfoEl = this.trackRowEl.createDiv({ cls: "stereo-track-info" });
 		this.titleEl = this.trackInfoEl.createDiv({ cls: "stereo-track-title", text: "Nothing playing" });
 		this.artistEl = this.trackInfoEl.createDiv({ cls: "stereo-track-artist" });
 		this.albumEl = this.trackInfoEl.createDiv({ cls: "stereo-track-album" });
@@ -559,6 +936,9 @@ export class StereoView extends ItemView {
 			this.setActiveTab("library");
 			this.library.openAlbum(track.albumId, track.album ?? "");
 		});
+		this.registerDomEvent(this.trackRowEl, "contextmenu", (evt) =>
+			this.showTrackCopyMenu(evt)
+		);
 
 		// Seek row: elapsed | slider | −remaining
 		const seekRow = page.createDiv({ cls: "stereo-seek-row" });
@@ -590,31 +970,24 @@ export class StereoView extends ItemView {
 			void this.plugin.player.togglePlayPause();
 		});
 		this.playButton.addClass("stereo-play-button");
+		this.playButton.addClass("stereo-play-toggle");
 		this.nextButton = this.iconButton(transportRow, "skip-forward", "Next", () => {
 			void this.plugin.player.next();
 		});
 
-		// Volume row
-		const volumeRow = page.createDiv({ cls: "stereo-volume-row" });
-		setIcon(volumeRow.createSpan({ cls: "stereo-volume-icon" }), "volume-2");
-		this.volumeSlider = volumeRow.createEl("input", {
-			cls: "stereo-volume",
-			type: "range",
-			attr: { min: "0", max: "100", step: "1", "aria-label": "Volume" },
-		});
-		this.registerDomEvent(this.volumeSlider, "input", () => {
-			this.plugin.player.setVolume(Number(this.volumeSlider.value) / 100);
-		});
-
-		// Extras row below volume: queue · lyrics · station · favorite (playback
-		// modes live on the queue page — they operate on the queue).
+		// Extras row: queue · lyrics · random · station · favorite · share · volume
+		// (playback modes live on the queue page — they operate on the queue).
 		const extrasRow = page.createDiv({ cls: "stereo-extras-row" });
+		this.extrasRow = extrasRow;
 		this.queueButton = this.iconButton(extrasRow, "list-music", "Queue", () => {
-			this.setActiveTab("queue");
+			this.queueVisible = !this.queueVisible;
+			if (this.queueVisible) this.lyricsVisible = false;
+			this.applyArtPanels();
 		});
 		this.lyricsButton = this.iconButton(extrasRow, "mic-vocal", "Lyrics", () => {
 			this.lyricsVisible = !this.lyricsVisible;
-			this.applyLyricsVisibility();
+			if (this.lyricsVisible) this.queueVisible = false;
+			this.applyArtPanels();
 		});
 		this.iconButton(extrasRow, "dices", "Play a random song", () => {
 			void (async () => {
@@ -656,8 +1029,200 @@ export class StereoView extends ItemView {
 				new Notice("Could not update favorites on the server.");
 			});
 		});
+		this.trackShareButton = this.iconButton(
+			extrasRow,
+			"share-2",
+			"Share track",
+			() => {
+				const track = this.plugin.player.getState().track;
+				if (!track || track.streamUrl) return;
+				this.plugin.openShare(shareTargetForSong(track));
+			}
+		);
+		this.trackShareButton.setAttribute("aria-haspopup", "menu");
+		this.registerDomEvent(this.trackShareButton, "contextmenu", (event) => {
+			this.showTrackShareMenu(event);
+		});
 
 		this.errorEl = page.createDiv({ cls: "stereo-error" });
+	}
+
+	/** Create or remove the volume control to match the setting. */
+	private syncVolumeControl(): void {
+		if (!this.plugin.settings.volumeControl) {
+			this.destroyVolumeControl();
+			this.plugin.applyVolumeControlSetting();
+			return;
+		}
+		if (!this.volumeControlEl) this.createVolumeControl();
+	}
+
+	private createVolumeControl(): void {
+		if (this.volumeControlEl || !this.extrasRow) return;
+		const control = this.extrasRow.createDiv({ cls: "stereo-volume-control" });
+		this.volumeControlEl = control;
+		const button = this.iconButton(control, "volume-2", "Volume", () => {
+			this.toggleVolumePopup();
+		});
+		this.volumeButton = button;
+		button.setAttribute("aria-haspopup", "true");
+		button.setAttribute("aria-expanded", "false");
+		const popup = control.createDiv({
+			cls: "stereo-volume-popup stereo-hidden",
+		});
+		this.volumePopup = popup;
+		// Decorative triangular track and the slot both live behind the
+		// native range input, which stays fully interactive.
+		popup.createDiv({ cls: "stereo-volume-rail" });
+		popup.createDiv({ cls: "stereo-volume-slot" });
+		const slider = popup.createEl("input", {
+			cls: "stereo-volume",
+			type: "range",
+			attr: {
+				min: "0",
+				max: "100",
+				step: "1",
+				"aria-label": "Volume",
+				"aria-orientation": "vertical",
+			},
+		});
+		this.volumeSlider = slider;
+		this.registerDomEvent(slider, "input", () => {
+			this.plugin.player.setVolume(Number(slider.value) / 100);
+		});
+		this.registerVolumeDismissListeners();
+
+		// Wheel over the button or the slider changes volume in 5% steps.
+		// Delta is accumulated so trackpads do not race through the range.
+		this.registerDomEvent(
+			control,
+			"wheel",
+			(evt) => {
+				if (evt.deltaY === 0) return;
+				evt.preventDefault();
+				if (!popup.hasClass("stereo-hidden")) this.scheduleVolumeHide();
+				let delta = evt.deltaY;
+				if (evt.deltaMode === 1) delta *= 16;
+				else if (evt.deltaMode === 2) delta *= 100;
+				this.volumeWheelDelta += delta;
+				const steps = Math.trunc(this.volumeWheelDelta / 100);
+				if (steps === 0) return;
+				this.volumeWheelDelta -= steps * 100;
+				const volume = this.plugin.player.getState().volume - steps * 0.05;
+				this.plugin.player.setVolume(Math.round(volume * 100) / 100);
+				this.openVolumePopup(false);
+			},
+			{ passive: false }
+		);
+	}
+
+	private destroyVolumeControl(): void {
+		this.clearVolumeHideTimer();
+		this.unregisterVolumeDismissListeners();
+		this.volumeWheelDelta = 0;
+		this.volumeControlEl?.remove();
+		this.volumeControlEl = null;
+		this.volumeButton = null;
+		this.volumePopup = null;
+		this.volumeSlider = null;
+	}
+
+	/** Close the popover on outside clicks/keys; only while the control exists. */
+	private registerVolumeDismissListeners(): void {
+		if (this.volumeDismissCleanup) return;
+		const doc = this.containerEl.ownerDocument;
+		const onPointerDown = (evt: PointerEvent): void => {
+			if (!this.volumePopup || this.volumePopup.hasClass("stereo-hidden")) return;
+			const target = evt.target as Node | null;
+			if (target && this.volumeControlEl?.contains(target)) {
+				// Keep it open while the user is grabbing the slider/button.
+				this.clearVolumeHideTimer();
+				return;
+			}
+			this.closeVolumePopup();
+		};
+		const onPointerUp = (): void => {
+			if (!this.volumePopup || this.volumePopup.hasClass("stereo-hidden")) return;
+			this.scheduleVolumeHide();
+		};
+		const onPointerCancel = (): void => {
+			if (!this.volumePopup || this.volumePopup.hasClass("stereo-hidden")) return;
+			this.scheduleVolumeHide();
+		};
+		const onKeyDown = (evt: KeyboardEvent): void => {
+			if (!this.volumePopup || this.volumePopup.hasClass("stereo-hidden")) return;
+			if (evt.key === "Escape") {
+				this.closeVolumePopup(true);
+				return;
+			}
+			const target = evt.target as Node | null;
+			if (target && this.volumeControlEl?.contains(target)) {
+				this.scheduleVolumeHide();
+			}
+		};
+		doc.addEventListener("pointerdown", onPointerDown);
+		doc.addEventListener("pointerup", onPointerUp);
+		doc.addEventListener("pointercancel", onPointerCancel);
+		doc.addEventListener("keydown", onKeyDown);
+		this.volumeDismissCleanup = () => {
+			doc.removeEventListener("pointerdown", onPointerDown);
+			doc.removeEventListener("pointerup", onPointerUp);
+			doc.removeEventListener("pointercancel", onPointerCancel);
+			doc.removeEventListener("keydown", onKeyDown);
+		};
+	}
+
+	private unregisterVolumeDismissListeners(): void {
+		this.volumeDismissCleanup?.();
+		this.volumeDismissCleanup = null;
+	}
+
+	private toggleVolumePopup(): void {
+		if (!this.volumePopup) return;
+		if (this.volumePopup.hasClass("stereo-hidden")) {
+			this.openVolumePopup();
+		} else {
+			this.closeVolumePopup();
+		}
+	}
+
+	private openVolumePopup(focusSlider = true): void {
+		if (!this.volumePopup || !this.volumeButton) return;
+		this.volumePopup.removeClass("stereo-hidden");
+		this.volumeButton.setAttribute("aria-expanded", "true");
+		this.volumeButton.addClass("stereo-button-active");
+		if (focusSlider) this.volumeSlider?.focus();
+		this.scheduleVolumeHide();
+	}
+
+	private closeVolumePopup(returnFocus = false): void {
+		this.clearVolumeHideTimer();
+		if (!this.volumePopup || this.volumePopup.hasClass("stereo-hidden")) return;
+		this.volumePopup.addClass("stereo-hidden");
+		this.volumeButton?.setAttribute("aria-expanded", "false");
+		this.volumeButton?.removeClass("stereo-button-active");
+		if (returnFocus) this.volumeButton?.focus();
+	}
+
+	/** Hide the popover after three seconds without interaction. */
+	private scheduleVolumeHide(): void {
+		this.clearVolumeHideTimer();
+		this.volumeHideTimer = window.setTimeout(() => {
+			this.volumeHideTimer = null;
+			const control = this.volumeControlEl;
+			if (!control) return;
+			// Only hand focus back if focus is still in the control; otherwise
+			// auto-hiding must not steal it from wherever the user went.
+			const active = control.ownerDocument.activeElement;
+			this.closeVolumePopup(control.contains(active));
+		}, 3000);
+	}
+
+	private clearVolumeHideTimer(): void {
+		if (this.volumeHideTimer !== null) {
+			window.clearTimeout(this.volumeHideTimer);
+			this.volumeHideTimer = null;
+		}
 	}
 
 	private buildQueuePage(page: HTMLElement): void {
@@ -670,6 +1235,14 @@ export class StereoView extends ItemView {
 			text: "More",
 			attr: { "aria-label": "Add more station tracks" },
 		});
+		this.queueShareButton = this.iconButton(
+			actions,
+			"share-2",
+			"Share queue",
+			() => {
+				void this.plugin.openShareQueue();
+			}
+		);
 		this.registerDomEvent(this.moreButton, "click", async () => {
 			this.moreButton.disabled = true;
 			try {
@@ -784,8 +1357,84 @@ export class StereoView extends ItemView {
 		this.queueDropRow = null;
 	}
 
+	private showTrackShareMenu(evt: MouseEvent): void {
+		const track = this.plugin.player.getState().track;
+		if (!track || track.streamUrl) return;
+		evt.preventDefault();
+		const menu = new Menu();
+		menu.addItem((item) =>
+			item
+				.setTitle("Share track")
+				.setIcon("music")
+				.onClick(() => {
+					this.plugin.openShare(shareTargetForSong(track));
+				})
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("Share album")
+				.setIcon("disc")
+				.setDisabled(!track.albumId)
+				.onClick(() => {
+					if (!track.albumId) return;
+					this.plugin.openShare({
+						kind: "album",
+						resourceIds: [track.albumId],
+						title: track.album ?? "Album",
+						subtitle: ["Album", track.artist]
+							.filter(Boolean)
+							.join(" · "),
+					});
+				})
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("Share artist")
+				.setIcon("user")
+				.setDisabled(!track.artistId)
+				.onClick(() => {
+					if (!track.artistId) return;
+					this.plugin.openShare({
+						kind: "artist",
+						resourceIds: [track.artistId],
+						title: track.artist ?? "Artist",
+						subtitle: "Artist",
+					});
+				})
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("Share playlist…")
+				.setIcon("list-music")
+				.onClick(() => {
+					void this.pickPlaylistToShare();
+				})
+		);
+		menu.showAtMouseEvent(evt);
+	}
+
+	private async pickPlaylistToShare(): Promise<void> {
+		try {
+			const playlists = await this.plugin.client.getPlaylists();
+			if (playlists.length === 0) {
+				new Notice("No playlists found.");
+				return;
+			}
+			new PlaylistSharePickerModal(
+				this.app,
+				playlists,
+				(playlist) => {
+					this.plugin.openShare(shareTargetForPlaylist(playlist));
+				}
+			).open();
+		} catch {
+			new Notice("Could not load playlists.");
+		}
+	}
+
 	private showQueueMenu(index: number, position: { x: number; y: number }): void {
 		const queue = this.plugin.player.getState().queue;
+		const song = queue[index];
 		const menu = new Menu();
 		menu.addItem((item) => {
 			item.setTitle("Move to next").setIcon("list-plus")
@@ -793,13 +1442,92 @@ export class StereoView extends ItemView {
 					if (this.plugin.player.getState().queue === queue) this.plugin.player.moveToNext(index);
 				});
 		});
+		if (
+			this.plugin.settings.contextualCopyButtons ||
+			this.canShareSong(song)
+		) {
+			menu.addSeparator();
+		}
+		this.addSongCopyItems(menu, song, false);
+		this.addSongShareItem(menu, song, false);
 		menu.showAtPosition(position);
+	}
+
+	/** Right-click a row in the inline Now Playing queue: copy and share actions. */
+	private showSongCopyMenu(evt: MouseEvent, song: Song | undefined): void {
+		if (!song) return;
+		const copy = this.plugin.settings.contextualCopyButtons;
+		const share = this.canShareSong(song);
+		if (!copy && !share) return;
+		evt.preventDefault();
+		const menu = new Menu();
+		this.addSongCopyItems(menu, song, false);
+		this.addSongShareItem(menu, song, copy);
+		menu.showAtMouseEvent(evt);
+	}
+
+	private canShareSong(song: Song | undefined): boolean {
+		return (
+			!!song &&
+			!song.streamUrl &&
+			this.plugin.settings.sharingEnabled
+		);
+	}
+
+	private addSongShareItem(
+		menu: Menu,
+		song: Song | undefined,
+		separator: boolean
+	): void {
+		if (!this.canShareSong(song) || !song) return;
+		if (separator) menu.addSeparator();
+		menu.addItem((item) =>
+			item
+				.setTitle("Share…")
+				.setIcon("share-2")
+				.onClick(() => {
+					this.plugin.openShare(shareTargetForSong(song));
+				})
+		);
+	}
+
+	/** Shared copy entries for queue rows (editor and inline player). */
+	private addSongCopyItems(
+		menu: Menu,
+		song: Song | undefined,
+		separator: boolean
+	): void {
+		if (!this.plugin.settings.contextualCopyButtons) return;
+		const artist = song?.artist?.trim() ?? "";
+		const title = song?.title?.trim() ?? "";
+		const album = song?.album?.trim() ?? "";
+		const artistTrack = [artist, title].filter(Boolean).join(" - ");
+		const artistAlbumTrack = [artist, album, title].filter(Boolean).join(" - ");
+		if (separator) menu.addSeparator();
+		menu.addItem((item) =>
+			item
+				.setTitle("Copy artist - track")
+				.setIcon("copy")
+				.setDisabled(!artist || !title)
+				.onClick(() => this.copyToClipboard(artistTrack))
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("Copy artist - album - track")
+				.setIcon("copy")
+				.setDisabled(!artist || !album || !title)
+				.onClick(() => this.copyToClipboard(artistAlbumTrack))
+		);
 	}
 
 	private buildMiniPlayer(root: HTMLElement): void {
 		this.miniEl = root.createDiv({ cls: "stereo-mini" });
 
-		const thumb = this.miniEl.createDiv({ cls: "stereo-mini-thumb" });
+		// Top row: cover and track info. Two text lines (title, then artist —
+		// album) keep the row the same height as the cover. Artist and album
+		// navigate into the library when known.
+		const top = this.miniEl.createDiv({ cls: "stereo-mini-top" });
+		const thumb = top.createDiv({ cls: "stereo-mini-thumb" });
 		this.miniThumbImg = thumb.createEl("img", {
 			cls: "stereo-mini-cover stereo-hidden",
 			attr: { alt: "" },
@@ -810,22 +1538,88 @@ export class StereoView extends ItemView {
 		setIcon(this.miniThumbPlaceholder, "music");
 
 		// Clicking the track info opens the full player.
-		const meta = this.miniEl.createDiv({ cls: "stereo-mini-meta" });
+		const meta = top.createDiv({ cls: "stereo-mini-meta" });
 		this.miniTitleEl = meta.createDiv({
 			cls: "stereo-mini-title",
 			text: "Nothing playing",
 		});
-		this.miniArtistEl = meta.createDiv({ cls: "stereo-mini-artist" });
+		const byline = meta.createDiv({ cls: "stereo-mini-byline" });
+		this.miniArtistEl = byline.createSpan({ cls: "stereo-mini-artist" });
+		this.miniSepEl = byline.createSpan({
+			cls: "stereo-mini-sep stereo-hidden",
+			text: "—",
+		});
+		this.miniAlbumEl = byline.createSpan({ cls: "stereo-mini-album" });
 		this.registerDomEvent(meta, "click", () => {
 			this.setActiveTab("nowPlaying");
 		});
+		this.registerDomEvent(meta, "contextmenu", (evt) =>
+			this.showTrackCopyMenu(evt)
+		);
+		this.registerDomEvent(this.miniArtistEl, "click", (evt) => {
+			const track = this.plugin.player.getState().track;
+			if (!track?.artistId) return;
+			evt.stopPropagation();
+			this.setActiveTab("library");
+			this.library.openArtist(track.artistId, track.artist ?? "");
+		});
+		this.registerDomEvent(this.miniAlbumEl, "click", (evt) => {
+			const track = this.plugin.player.getState().track;
+			if (!track?.albumId) return;
+			evt.stopPropagation();
+			this.setActiveTab("library");
+			this.library.openAlbum(track.albumId, track.album ?? "");
+		});
 
-		this.miniPlayButton = this.iconButton(this.miniEl, "play", "Play or pause", () => {
+		// Like sits on the right edge of the top row, sized like the mini
+		// transport skips.
+		this.miniFavoriteButton = this.iconButton(
+			top,
+			"heart",
+			"Add to favorites",
+			() => {
+				const track = this.plugin.player.getState().track;
+				if (!track || track.streamUrl) return;
+				this.plugin.toggleSongFavorite(track).catch(() => {
+					new Notice("Could not update favorites on the server.");
+				});
+			}
+		);
+		this.miniFavoriteButton.addClass("stereo-mini-heart");
+
+		// Bottom row: elapsed · seek · transport.
+		const bottom = this.miniEl.createDiv({ cls: "stereo-mini-bottom" });
+		this.miniElapsedEl = bottom.createDiv({
+			cls: "stereo-time stereo-mini-time",
+			text: "0:00",
+		});
+		this.miniSeekSlider = bottom.createEl("input", {
+			cls: "stereo-seek stereo-mini-seek",
+			type: "range",
+			attr: { min: "0", max: "0", step: "1", "aria-label": "Seek" },
+		});
+		this.registerDomEvent(this.miniSeekSlider, "input", () => {
+			this.miniSeeking = true;
+			this.miniElapsedEl.setText(
+				formatTime(Number(this.miniSeekSlider.value))
+			);
+		});
+		this.registerDomEvent(this.miniSeekSlider, "change", () => {
+			this.plugin.player.seek(Number(this.miniSeekSlider.value));
+			this.miniSeeking = false;
+		});
+		this.miniPreviousButton = this.iconButton(bottom, "skip-back", "Previous", () => {
+			void this.plugin.player.previous();
+		});
+		this.miniPreviousButton.addClass("stereo-mini-skip");
+		this.miniPlayButton = this.iconButton(bottom, "play", "Play or pause", () => {
 			void this.plugin.player.togglePlayPause();
 		});
-		this.iconButton(this.miniEl, "list-music", "Queue", () => {
-			this.setActiveTab("queue");
+		this.miniPlayButton.addClass("stereo-play-toggle");
+		this.miniNextButton = this.iconButton(bottom, "skip-forward", "Next", () => {
+			void this.plugin.player.next();
 		});
+		this.miniNextButton.addClass("stereo-mini-skip");
 	}
 
 	private saveQueueAsPlaylist(): void {
@@ -864,16 +1658,23 @@ export class StereoView extends ItemView {
 
 	private setActiveTab(tab: TabId): void {
 		// Picking a tab always returns to the pages, ending any active search.
+		this.closeVolumePopup();
 		this.search?.close();
 		this.activeTab = tab;
 		for (const id of TAB_IDS) {
 			this.pages[id].toggleClass("stereo-page-active", id === tab);
 			this.tabButtons[id]?.toggleClass("stereo-tab-active", id === tab);
 		}
-		this.queueButton?.toggleClass("stereo-button-active", tab === "queue");
 		this.updateMiniVisibility();
 		this.updateVizRunning();
 		this.updateArtSize();
+		if (tab === "nowPlaying" && this.queueVisible) {
+			const index = this.plugin.player.getState().index;
+			requestAnimationFrame(() => this.centerNowQueue(index));
+		}
+		if (tab === "queue") {
+			requestAnimationFrame(() => this.centerQueueEditor());
+		}
 	}
 
 	/** The mini player shows on every screen except the full player. */
@@ -926,16 +1727,54 @@ export class StereoView extends ItemView {
 		this.albumEl.toggleClass("stereo-link", !!state.track?.albumId);
 
 		setIcon(this.playButton, state.playing ? "pause" : "play");
+		this.playButton.toggleClass("stereo-playing", state.playing);
 		this.playButton.disabled = !state.track;
 		this.miniTitleEl.setText(state.track?.title ?? "Nothing playing");
 		this.miniArtistEl.setText(state.track?.artist ?? "");
+		this.miniAlbumEl.setText(state.track?.album ?? "");
+		this.miniArtistEl.toggleClass("stereo-mini-link", !!state.track?.artistId);
+		this.miniAlbumEl.toggleClass("stereo-mini-link", !!state.track?.albumId);
+		this.miniSepEl.toggleClass(
+			"stereo-hidden",
+			!state.track?.artist || !state.track?.album
+		);
+		this.miniSeekSlider.max = String(Math.floor(state.duration));
+		this.miniSeekSlider.disabled = !state.track || state.duration <= 0;
+		if (!this.miniSeeking) {
+			this.miniSeekSlider.value = String(Math.floor(state.position));
+			this.miniElapsedEl.setText(formatTime(state.position));
+		}
 		setIcon(this.miniPlayButton, state.playing ? "pause" : "play");
+		this.miniPlayButton.toggleClass("stereo-playing", state.playing);
 		this.miniPlayButton.disabled = !state.track;
+		this.miniPreviousButton.disabled = !state.track;
+		this.miniNextButton.disabled = !this.plugin.player.canNext();
+		this.miniFavoriteButton.disabled = !state.track || !!state.track.streamUrl;
+		this.miniFavoriteButton.toggleClass(
+			"stereo-button-active",
+			!!state.track?.starred
+		);
+		this.miniFavoriteButton.setAttribute(
+			"aria-label",
+			state.track?.starred ? "Remove from favorites" : "Add to favorites"
+		);
 		this.favoriteButton.disabled = !state.track || !!state.track.streamUrl;
 		this.favoriteButton.toggleClass("stereo-button-active", !!state.track?.starred);
 		this.favoriteButton.setAttribute(
 			"aria-label",
 			state.track?.starred ? "Remove from favorites" : "Add to favorites"
+		);
+		this.trackShareButton.disabled = !state.track || !!state.track.streamUrl;
+		this.trackShareButton.toggleClass(
+			"stereo-hidden",
+			!this.plugin.settings.sharingEnabled
+		);
+		this.queueShareButton.disabled = !state.queue.some(
+			(song) => !song.streamUrl
+		);
+		this.queueShareButton.toggleClass(
+			"stereo-hidden",
+			!this.plugin.settings.sharingEnabled
 		);
 		this.previousButton.disabled = !state.track;
 		this.nextButton.disabled = !this.plugin.player.canNext();
@@ -972,7 +1811,17 @@ export class StereoView extends ItemView {
 			this.setRemaining(state.position, state.duration);
 		}
 
-		this.volumeSlider.value = String(Math.round(state.volume * 100));
+		if (this.volumeSlider && this.volumePopup) {
+			this.volumeSlider.value = String(Math.round(state.volume * 100));
+			this.volumePopup.style.setProperty(
+				"--stereo-volume-level",
+				`${Math.round(state.volume * 100)}%`
+			);
+			this.volumePopup.style.setProperty(
+				"--stereo-volume-ratio",
+				String(state.volume)
+			);
+		}
 
 		this.errorEl.setText(state.error ?? "");
 		this.errorEl.toggleClass("stereo-error-visible", state.error != null);
@@ -988,7 +1837,72 @@ export class StereoView extends ItemView {
 			this.renderedQueue = state.queue;
 			this.renderedIndex = state.index;
 			this.renderQueue(state);
+			if (this.queueVisible) this.renderNowQueue(state, true);
 		}
+	}
+
+	/** Compact, read-only queue shown in place of the album art. */
+	private renderNowQueue(
+		state: Readonly<PlayerState>,
+		center: boolean
+	): void {
+		const list = this.nowQueueScroll;
+		list.empty();
+		if (state.queue.length === 0) {
+			list.removeAttribute("role");
+			list.createDiv({ cls: "stereo-queue-empty", text: "The queue is empty." });
+			return;
+		}
+
+		list.setAttribute("role", "list");
+		state.queue.forEach((song, i) => {
+			const row = list.createDiv({
+				cls: "stereo-queue-row stereo-now-queue-row",
+				attr: { role: "listitem" },
+			});
+			row.dataset.queueIndex = String(i);
+			row.tabIndex = 0;
+			row.toggleClass("stereo-queue-row-current", i === state.index);
+			row.setAttribute("aria-label", `${i + 1}. ${song.title}. Play.`);
+			row.createDiv({ cls: "stereo-queue-row-number", text: String(i + 1) });
+			const meta = row.createDiv({ cls: "stereo-queue-row-meta" });
+			meta.createDiv({ cls: "stereo-queue-row-title", text: song.title });
+			meta.createDiv({ cls: "stereo-queue-row-artist", text: song.artist ?? "" });
+		});
+
+		if (center && state.index >= 0) {
+			const index = state.index;
+			requestAnimationFrame(() => this.centerNowQueue(index));
+		}
+	}
+
+	/** Put the current row about a third of the way down the panel, leaving
+	 * the upcoming queue visible below it. */
+	private centerNowQueue(index: number): void {
+		if (!this.queueVisible) return;
+		const list = this.nowQueueScroll;
+		if (!list || list.clientHeight === 0) return;
+		const rows = list.querySelectorAll<HTMLElement>(".stereo-now-queue-row");
+		const row = rows[index];
+		if (!row) return;
+		const listRect = list.getBoundingClientRect();
+		const rowRect = row.getBoundingClientRect();
+		const rowTop = rowRect.top - listRect.top + list.scrollTop;
+		const target = rowTop - listRect.height / 3 + rowRect.height / 2;
+		list.scrollTo({ top: Math.max(0, target), behavior: "auto" });
+	}
+
+	/** Same one-third positioning for the full Queue editor tab. */
+	private centerQueueEditor(): void {
+		const list = this.queueList;
+		if (!list || list.clientHeight === 0) return;
+		const row = list.querySelector<HTMLElement>(".stereo-queue-row-current");
+		if (!row) return;
+		const listRect = list.getBoundingClientRect();
+		const rowRect = row.getBoundingClientRect();
+		const rowTop = rowRect.top - listRect.top + list.scrollTop;
+		const target = rowTop - listRect.height / 3 + rowRect.height / 2;
+		list.scrollTo({ top: Math.max(0, target), behavior: "auto" });
 	}
 
 	private renderArt(state: Readonly<PlayerState>): void {
@@ -1003,7 +1917,11 @@ export class StereoView extends ItemView {
 			this.miniThumbImg.addClass("stereo-hidden");
 			this.miniThumbImg.removeAttribute("src");
 			this.miniThumbPlaceholder.removeClass("stereo-hidden");
+			this.trackCoverImg.addClass("stereo-hidden");
+			this.trackCoverImg.removeAttribute("src");
+			this.trackCoverPlaceholder.removeClass("stereo-hidden");
 			this.viz.setCoverImage(null);
+			this.updateTrackCoverVisibility();
 			return;
 		}
 		this.artImg.removeClass("stereo-hidden");
@@ -1014,6 +1932,10 @@ export class StereoView extends ItemView {
 		this.miniThumbImg.removeClass("stereo-hidden");
 		this.miniThumbPlaceholder.addClass("stereo-hidden");
 		this.miniThumbImg.src = this.plugin.client.coverArtUrl(coverArt, 120);
+		this.trackCoverImg.removeClass("stereo-hidden");
+		this.trackCoverPlaceholder.addClass("stereo-hidden");
+		this.trackCoverImg.src = this.plugin.client.coverArtUrl(coverArt, 200);
+		this.updateTrackCoverVisibility();
 	}
 
 	private renderQueue(state: Readonly<PlayerState>): void {
@@ -1053,6 +1975,9 @@ export class StereoView extends ItemView {
 			});
 			setIcon(removeButton, "x");
 		});
+		if (this.activeTab === "queue") {
+			requestAnimationFrame(() => this.centerQueueEditor());
+		}
 	}
 }
 

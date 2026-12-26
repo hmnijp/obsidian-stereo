@@ -1020,21 +1020,48 @@ export class StereoSettingTab extends PluginSettingTab {
 		if (this.commitTimer !== null) window.clearTimeout(this.commitTimer);
 		this.commitTimer = window.setTimeout(() => {
 			this.commitTimer = null;
-			const keys = [...this.pendingKeys];
-			this.pendingKeys.clear();
-			if (keys.some((pending) => STATUS_BAR_KEYS.has(pending))) {
-				this.plugin.applyStatusBarSetting();
-			}
-			if (
-				keys.some(
-					(pending) =>
-						VIEW_REFRESH_KEYS.has(pending) || pending === "lyricsFontSize"
-				)
-			) {
-				this.plugin.refreshNowPlayingViews();
-			}
-			void this.plugin.saveSettings();
+			this.flushPendingCommit();
 		}, 150);
+	}
+
+	/**
+	 * Apply and persist the keys collected during a debounced edit. Runs from
+	 * the timer and when the tab is hidden so leaving settings keeps the change.
+	 */
+	private flushPendingCommit(): void {
+		const keys = [...this.pendingKeys];
+		this.pendingKeys.clear();
+		if (keys.length === 0) return;
+		if (keys.some((pending) => STATUS_BAR_KEYS.has(pending))) {
+			this.plugin.applyStatusBarSetting();
+		}
+		if (
+			keys.some(
+				(pending) =>
+					VIEW_REFRESH_KEYS.has(pending) || pending === "lyricsFontSize"
+			)
+		) {
+			this.plugin.refreshNowPlayingViews();
+		}
+		void this.plugin.saveSettings();
+	}
+
+	/** Drop a pending debounce without saving; called when the plugin unloads. */
+	cancelPendingCommit(): void {
+		if (this.commitTimer !== null) {
+			window.clearTimeout(this.commitTimer);
+			this.commitTimer = null;
+		}
+		this.pendingKeys.clear();
+	}
+
+	hide(): void {
+		if (this.commitTimer !== null) {
+			window.clearTimeout(this.commitTimer);
+			this.commitTimer = null;
+		}
+		this.flushPendingCommit();
+		super.hide();
 	}
 
 	// ------------------------------------------------------------------

@@ -108,6 +108,7 @@ export default class StereoPlugin extends Plugin {
 		true
 	);
 	private statusBar: StatusBarPlayer | null = null;
+	private settingsTab: StereoSettingTab | null = null;
 	private openViews: SavedView[] = [];
 	private lastViewSide: Side = "right";
 	private viewsInitialized = false;
@@ -151,7 +152,7 @@ export default class StereoPlugin extends Plugin {
 
 		this.registerView(STEREO_VIEW_TYPE, (leaf) => new StereoView(leaf, this));
 		this.registerView(SHARES_VIEW_TYPE, (leaf) => new SharesView(leaf, this));
-		this.addSettingTab(new StereoSettingTab(this.app, this));
+		this.addSettingTab((this.settingsTab = new StereoSettingTab(this.app, this)));
 
 		const statusBarItem = this.addStatusBarItem();
 		if (statusBarItem) {
@@ -266,6 +267,8 @@ export default class StereoPlugin extends Plugin {
 		this.connection.stop();
 		this.statusBar?.destroy();
 		this.statusBar = null;
+		this.settingsTab?.cancelPendingCommit();
+		this.settingsTab = null;
 		this.player.destroy();
 		this.favorites.destroy();
 		this.ratings.destroy();

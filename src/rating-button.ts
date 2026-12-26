@@ -114,4 +114,3 @@ export function setStarsDisabled(
 ): void {
 	for (const button of buttons) button.disabled = disabled;
 }
-

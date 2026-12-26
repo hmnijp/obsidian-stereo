@@ -113,12 +113,16 @@ export interface StereoSettings {
 	showShuffleButton: boolean;
 	/** Show the heart button for the current track. */
 	showFavoriteButton: boolean;
+	/** Show the add-to-playlist button for the current track. */
+	showPlaylistButton: boolean;
 	/** Show the button that starts a station from the current track. */
 	showStationButton: boolean;
 	/** Show the share button for the current track. */
 	showShareButton: boolean;
 	/** Move repeat and shuffle beside Previous/Next instead of the extras row. */
 	repeatShuffleInTransport: boolean;
+	/** Reopen the left/right sidebar panes that were open when the plugin unloaded. */
+	restoreOpenViews: boolean;
 	/** Show 1–5 star ratings in track lists. */
 	showRating: boolean;
 	/** Show rating and favorite controls in the album-art corners. */
@@ -162,9 +166,11 @@ export const DEFAULT_SETTINGS: StereoSettings = {
 	showRepeatButton: true,
 	showShuffleButton: true,
 	showFavoriteButton: true,
+	showPlaylistButton: true,
 	showStationButton: true,
 	showShareButton: true,
 	repeatShuffleInTransport: false,
+	restoreOpenViews: true,
 	showRating: false,
 	showArtOverlays: true,
 	showRatingButton: true,
@@ -287,6 +293,7 @@ const VIEW_REFRESH_KEYS = new Set<string>([
 	"showRepeatButton",
 	"showShuffleButton",
 	"showFavoriteButton",
+	"showPlaylistButton",
 	"showStationButton",
 	"showShareButton",
 	"repeatShuffleInTransport",
@@ -443,6 +450,11 @@ export class StereoSettingTab extends PluginSettingTab {
 						control: { type: "toggle", key: "showRatingButton" },
 					},
 					{
+						name: "Add to playlist button",
+						desc: "Show the add-to-playlist button in the extras row for the current track.",
+						control: { type: "toggle", key: "showPlaylistButton" },
+					},
+					{
 						name: "Station button",
 						desc: "Show the button that starts a station from the current track.",
 						control: { type: "toggle", key: "showStationButton" },
@@ -456,6 +468,17 @@ export class StereoSettingTab extends PluginSettingTab {
 						name: "Repeat and shuffle in transport row",
 						desc: "Place repeat to the left of Previous and shuffle to the right of Next, using the transport button size. When off, both stay in the extras row.",
 						control: { type: "toggle", key: "repeatShuffleInTransport" },
+					},
+				],
+			},
+			{
+				type: "group",
+				heading: "Workspace",
+				items: [
+					{
+						name: "Restore open players",
+						desc: "Reopen every Stereo pane that was open in the left or right sidebar when the plugin was disabled. Obsidian already restores the layout after a normal app restart.",
+						control: { type: "toggle", key: "restoreOpenViews" },
 					},
 				],
 			},
